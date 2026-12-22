@@ -1,3 +1,4 @@
+import html
 import os
 import re
 import shutil
@@ -30,6 +31,17 @@ ARCHIVE_EXTS = (
     ".tar.bz2", ".tar.xz", ".gz", ".bz2", ".xz", ".cbz", ".cbr",
 )
 
+TEXT_EXTS = {
+    ".txt", ".md", ".log", ".rtf",
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css",
+    ".json", ".xml", ".yaml", ".yml", ".sh", ".bat", ".ps1",
+    ".sql", ".php", ".c", ".cpp", ".cc", ".h", ".hpp", ".java", ".kt", ".go", ".rs",
+    ".csv", ".tsv", ".ini", ".cfg", ".toml", ".env", ".gitignore",
+}
+
+TEXT_PART_CHARS = 3500
+MAX_TEXT_PARTS = 30
+
 health_app = Flask(__name__)
 
 
@@ -56,6 +68,14 @@ def sanitize_zip_name(raw_name: str) -> str:
     return sanitize_filename(name, "Mr_Sanskari_Archive")
 
 
+def format_size(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.2f} KB"
+    return f"{size_bytes / (1024 * 1024):.2f} MB"
+
+
 @dataclass
 class UserSession:
     mode: Optional[str] = None
@@ -66,8 +86,8 @@ class UserSession:
     pending_lock_source: Optional[str] = None
     pending_rename_path: Optional[str] = None
     pending_rename_name: Optional[str] = None
-    create_file_name: Optional[str] = None
-    text_parts: List[str] = field(default_factory=list)
+    pending_read_path: Optional[str] = None
+    pending_read_name: Optional[str] = None
     temp_dirs: List[str] = field(default_factory=list)
     jobs_done: int = 0
 
@@ -98,8 +118,8 @@ def reset_session(session: UserSession):
     session.pending_lock_source = None
     session.pending_rename_path = None
     session.pending_rename_name = None
-    session.create_file_name = None
-    session.text_parts.clear()
+    session.pending_read_path = None
+    session.pending_read_name = None
 
 
 def is_authorized(update: Update) -> bool:
@@ -118,7 +138,7 @@ def start_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("✏️ RENAME FILE", callback_data="mode_rename"),
-            InlineKeyboardButton("📝 CREATE FILE", callback_data="mode_create_file"),
+            InlineKeyboardButton("📖 READ TEXT", callback_data="mode_read_text"),
         ],
         [
             InlineKeyboardButton("📊 STATS", callback_data="cmd_stats"),
@@ -140,19 +160,6 @@ def create_batch_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def create_file_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("💾 Save File", callback_data="cf_save"),
-            InlineKeyboardButton("➕ Next Part", callback_data="cf_next"),
-        ],
-        [
-            InlineKeyboardButton("↩️ Undo Last", callback_data="cf_undo"),
-            InlineKeyboardButton("❌ Cancel", callback_data="cmd_clean"),
-        ],
-    ])
-
-
 def doc_quick_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
@@ -161,6 +168,7 @@ def doc_quick_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("✏️ Rename", callback_data="doc_rename"),
+            InlineKeyboardButton("📖 Read Text", callback_data="doc_read"),
         ],
     ])
 
@@ -168,6 +176,11 @@ def doc_quick_keyboard() -> InlineKeyboardMarkup:
 def is_archive_name(name: str) -> bool:
     low = name.lower()
     return any(low.endswith(ext) for ext in ARCHIVE_EXTS)
+
+
+def is_text_file_name(name: str) -> bool:
+    ext = os.path.splitext(name.lower())[1]
+    return ext in TEXT_EXTS
 
 
 def is_zip_encrypted(path: str) -> bool:
@@ -226,14 +239,31 @@ def collect_files(root_dir: str) -> List[str]:
     return found
 
 
+def split_text_parts(content: str, limit: int = TEXT_PART_CHARS) -> List[str]:
+    if not content:
+        return [""]
+    parts: List[str] = []
+    start = 0
+    n = len(content)
+    while start < n:
+        end = min(start + limit, n)
+        if end < n:
+            nl = content.rfind("\n", start + int(limit * 0.6), end)
+            if nl > start:
+                end = nl + 1
+        parts.append(content[start:end])
+        start = end
+    return parts
+
+
 async def add_item_to_batch(message, session: UserSession, local_path: str, label: str, size_bytes: int):
     session.files.append(local_path)
     session.total_bytes += size_bytes
     session.mode = "create_batch"
     zip_out = f"{sanitize_zip_name(session.zip_name or 'Mr_Sanskari_Archive')}.zip"
     await message.reply_text(
-        f"✅ Add hua: <code>{label}</code>\n"
-        f"📦 Target ZIP: <code>{zip_out}</code>\n"
+        f"✅ Add hua: <code>{html.escape(label)}</code>\n"
+        f"📦 Target ZIP: <code>{html.escape(zip_out)}</code>\n"
         f"Total items: <b>{len(session.files)}</b>",
         parse_mode="HTML",
         reply_markup=create_batch_keyboard(),
@@ -255,7 +285,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "2️⃣ <b>Extract Zip</b> - Unzip/extract with instant preview\n"
         "3️⃣ <b>Lock / Unlock Zip</b> - Encrypt or unlock archives\n"
         "4️⃣ <b>Rename File</b> - Rename any file & keep/set extension\n"
-        "5️⃣ <b>Create File</b> - Multi-part text/code buffer to file"
+        "5️⃣ <b>Read Text</b> - Extract text into tap-to-copy parts"
     )
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=start_keyboard())
 
@@ -267,8 +297,8 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session = get_session(uid)
     await update.message.reply_text(
         f"📊 Mode: <code>{session.mode or 'idle'}</code> | ZIP: <code>{session.zip_name or '-'}</code> | "
-        f"Parts: <code>{len(session.text_parts)}</code> | Batch: <code>{len(session.files)}</code> | "
-        f"Temp dirs: <code>{len(session.temp_dirs)}</code> | Jobs: <code>{session.jobs_done}</code>",
+        f"Batch: <code>{len(session.files)}</code> | Temp dirs: <code>{len(session.temp_dirs)}</code> | "
+        f"Jobs: <code>{session.jobs_done}</code>",
         parse_mode="HTML",
     )
 
@@ -287,8 +317,8 @@ async def cmd_formats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📁 <b>Supported Formats</b>\n"
         "• Extract/Unlock: .zip, .rar, .7z, .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz, .gz, .cbz, .cbr\n"
         "• Create/Lock: .zip (normal / AES)\n"
-        "• Rename File: Any file/photo/APK/PDF/archive\n"
-        "• Create File: .txt, .py, .html, .css, .js, .json, .md, .csv, etc.",
+        "• Rename File: Any file/photo/APK/archive\n"
+        "• Read Text: .txt, .py, .html, .css, .js, .json, .md, .csv, .log, etc.",
         parse_mode="HTML",
     )
 
@@ -327,18 +357,17 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reset_session(session)
         session.mode = "rename_wait_file"
         await query.message.reply_text("✏️ Rename karne ke liye koi bhi file ya photo bheje.")
-    elif data == "mode_create_file":
+    elif data == "mode_read_text":
         reset_session(session)
-        session.mode = "create_file_wait_name"
+        session.mode = "read_text_wait"
         await query.message.reply_text(
-            "📝 Banane wali file ka <b>naam + extension</b> bheje (jaise: <code>notes.txt</code>, <code>app.py</code>, <code>index.html</code>):",
+            "📖 Text nikalne ke liye notes/code file bheje (jaise: <code>.txt</code>, <code>.py</code>, <code>.html</code>, <code>.json</code>, <code>.md</code>).",
             parse_mode="HTML",
         )
     elif data == "cmd_stats":
         await query.message.reply_text(
             f"📊 Mode: {session.mode or 'idle'} | ZIP: {session.zip_name or '-'} | "
-            f"Parts: {len(session.text_parts)} | Batch: {len(session.files)} | "
-            f"Temp dirs: {len(session.temp_dirs)} | Jobs: {session.jobs_done}"
+            f"Batch: {len(session.files)} | Temp dirs: {len(session.temp_dirs)} | Jobs: {session.jobs_done}"
         )
     elif data == "cmd_clean":
         reset_session(session)
@@ -357,28 +386,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         session.mode = "wait_create_pw"
         await query.message.reply_text("🔑 Zip ke liye 1 password bheje:")
-    elif data == "cf_next":
-        session.mode = "create_file_buffer"
-        await query.message.reply_text(
-            f"➕ Part <b>{len(session.text_parts) + 1}</b> ke liye text/code paste karein.",
-            parse_mode="HTML",
-            reply_markup=create_file_keyboard(),
-        )
-    elif data == "cf_undo":
-        if not session.text_parts:
-            await query.message.reply_text("⚠️ Buffer khali hai.")
-            return
-        removed = session.text_parts.pop()
-        await query.message.reply_text(
-            f"↩️ Last part removed ({len(removed)} chars). Remaining parts: <b>{len(session.text_parts)}</b>",
-            parse_mode="HTML",
-            reply_markup=create_file_keyboard(),
-        )
-    elif data == "cf_save":
-        if not session.text_parts:
-            await query.message.reply_text("⚠️ Pehle kam se kam 1 text part bheje.")
-            return
-        await finalize_created_file(query.message, session)
     elif data == "doc_unzip" and session.pending_archive:
         await run_extract_flow(query.message, session, session.pending_archive, password=None)
     elif data == "doc_lock" and session.pending_lock_source:
@@ -387,8 +394,16 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "doc_rename" and session.pending_rename_path:
         session.mode = "rename_wait_name"
         await query.message.reply_text(
-            f"📄 Original: <code>{session.pending_rename_name}</code>\nNeeche naya naam likhein:",
+            f"📄 Original: <code>{html.escape(session.pending_rename_name or '')}</code>\nNeeche naya naam likhein:",
             parse_mode="HTML",
+        )
+    elif data == "doc_read" and session.pending_read_path:
+        await run_read_text_flow(
+            query.message,
+            session,
+            session.pending_read_path,
+            session.pending_read_name or os.path.basename(session.pending_read_path),
+            os.path.getsize(session.pending_read_path),
         )
 
 
@@ -418,6 +433,11 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📄 Original naam: <code>{file_name}</code>\nNeeche iska naya naam likhein:",
             parse_mode="HTML",
         )
+        return
+
+    if session.mode == "read_text_wait":
+        await update.message.reply_text("⚠️ Photo mein readable text nahi hai. Kripya notes/text file bheje.")
+        reset_session(session)
         return
 
     session.pending_lock_source = local_path
@@ -456,9 +476,13 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         session.pending_rename_name = file_name
         session.mode = "rename_wait_name"
         await update.message.reply_text(
-            f"📄 Original naam: <code>{file_name}</code>\nNeeche iska naya naam likhein:",
+            f"📄 Original naam: <code>{html.escape(file_name)}</code>\nNeeche iska naya naam likhein:",
             parse_mode="HTML",
         )
+        return
+
+    if session.mode == "read_text_wait":
+        await run_read_text_flow(update.message, session, local_path, file_name, doc.file_size or 0)
         return
 
     if session.mode == "extract_wait":
@@ -480,8 +504,10 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session.pending_lock_source = local_path
     session.pending_rename_path = local_path
     session.pending_rename_name = file_name
+    session.pending_read_path = local_path
+    session.pending_read_name = file_name
     await update.message.reply_text(
-        f"📄 <code>{file_name}</code> received.",
+        f"📄 <code>{html.escape(file_name)}</code> received.",
         parse_mode="HTML",
         reply_markup=doc_quick_keyboard(),
     )
@@ -493,45 +519,18 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raw_text = update.message.text
     if raw_text is None:
         return
-    session = get_session(update.effective_user.id)
-
-    if session.mode == "create_file_buffer":
-        session.text_parts.append(raw_text)
-        total_chars = sum(len(p) for p in session.text_parts)
-        await update.message.reply_text(
-            f"✅ Part <b>{len(session.text_parts)}</b> saved ({len(raw_text)} chars | Total: <b>{total_chars}</b> chars)\n"
-            f"Target: <code>{session.create_file_name}</code>",
-            parse_mode="HTML",
-            reply_markup=create_file_keyboard(),
-        )
-        return
-
     text = raw_text.strip()
     if not text:
         return
+    session = get_session(update.effective_user.id)
 
     if session.mode == "create_wait_name":
         session.zip_name = sanitize_zip_name(text)
         session.mode = "create_wait"
         await update.message.reply_text(
-            f"📦 ZIP naam set: <code>{session.zip_name}.zip</code>\n"
+            f"📦 ZIP naam set: <code>{html.escape(session.zip_name)}.zip</code>\n"
             "Ab photo, APK, document ya koi bhi file bheje.",
             parse_mode="HTML",
-        )
-        return
-
-    if session.mode == "create_file_wait_name":
-        fname = sanitize_filename(text, "notes.txt")
-        if "." not in fname:
-            fname = f"{fname}.txt"
-        session.create_file_name = fname
-        session.text_parts.clear()
-        session.mode = "create_file_buffer"
-        await update.message.reply_text(
-            f"📝 File set: <code>{fname}</code>\n"
-            "Ab text/code paste karein (2-3 parts aayein to bhi order safe rahega). Sab hone par <b>Save File</b> dabayein.",
-            parse_mode="HTML",
-            reply_markup=create_file_keyboard(),
         )
         return
 
@@ -553,6 +552,59 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await run_extract_flow(update.message, session, session.pending_archive, password=text)
 
 
+async def run_read_text_flow(message, session: UserSession, file_path: str, file_name: str, size_bytes: int):
+    try:
+        if not is_text_file_name(file_name) or is_archive_name(file_name):
+            await message.reply_text(
+                f"⚠️ <code>{html.escape(file_name)}</code> supported notes/text file nahi hai.",
+                parse_mode="HTML",
+            )
+            return
+
+        with open(file_path, "rb") as f:
+            raw = f.read()
+
+        if b"\x00" in raw[:4096]:
+            await message.reply_text("⚠️ Binary file detected — readable text nahi nikala ja sakta.")
+            return
+
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            content = raw.decode("utf-8", errors="replace")
+
+        parts = split_text_parts(content, limit=TEXT_PART_CHARS)
+        total_parts = len(parts)
+
+        await message.reply_text(
+            f"📖 <b>File:</b> <code>{html.escape(file_name)}</code>\n"
+            f"📦 <b>Size:</b> <code>{format_size(size_bytes or len(raw))}</code>\n"
+            f"🧩 <b>Parts:</b> <code>{total_parts}</code>",
+            parse_mode="HTML",
+        )
+
+        if total_parts > MAX_TEXT_PARTS:
+            parts = parts[:MAX_TEXT_PARTS]
+            await message.reply_text(
+                f"⚠️ File bahut badi hai; pehle <b>{MAX_TEXT_PARTS}</b> parts bheje ja rahe hain.",
+                parse_mode="HTML",
+            )
+
+        for idx, part in enumerate(parts, start=1):
+            safe_part = html.escape(part)
+            await message.reply_text(
+                f"<b>Part {idx}/{len(parts)}</b>\n<pre><code>{safe_part}</code></pre>",
+                parse_mode="HTML",
+            )
+
+        await message.reply_text("Done ✅")
+        session.jobs_done += 1
+    except Exception as e:
+        await message.reply_text(f"❌ Read failed: {html.escape(str(e))}", parse_mode="HTML")
+    finally:
+        reset_session(session)
+
+
 async def finalize_rename_file(message, session: UserSession, src_path: str, new_filename: str):
     out_dir = tempfile.mkdtemp(prefix="sanskari_ren_")
     session.temp_dirs.append(out_dir)
@@ -564,26 +616,6 @@ async def finalize_rename_file(message, session: UserSession, src_path: str, new
                 document=f,
                 filename=new_filename,
                 caption=f"✏️ Renamed: {new_filename}",
-            )
-        session.jobs_done += 1
-    finally:
-        reset_session(session)
-
-
-async def finalize_created_file(message, session: UserSession):
-    out_dir = tempfile.mkdtemp(prefix="sanskari_cf_")
-    session.temp_dirs.append(out_dir)
-    filename = sanitize_filename(session.create_file_name or "notes.txt", "notes.txt")
-    out_path = os.path.join(out_dir, filename)
-    try:
-        content = "".join(session.text_parts)
-        with open(out_path, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
-        with open(out_path, "rb") as f:
-            await message.reply_document(
-                document=f,
-                filename=filename,
-                caption=f"📝 File ready: {filename} ({len(session.text_parts)} parts)",
             )
         session.jobs_done += 1
     finally:
