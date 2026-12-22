@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -38,9 +39,17 @@ def health():
 def run_health_server():
     health_app.run(host="0.0.0.0", port=PORT, use_reloader=False)
 
+def sanitize_zip_name(raw_name: str) -> str:
+    name = raw_name.strip()
+    if name.lower().endswith(".zip"):
+        name = name[:-4]
+    name = re.sub(r'[\\/:*?"<>|]+', "_", name).strip(" .")
+    return name or "Mr_Sanskari_Archive"
+
 @dataclass
 class UserSession:
     mode: Optional[str] = None
+    zip_name: Optional[str] = None
     files: List[str] = field(default_factory=list)
     total_bytes: int = 0
     pending_archive: Optional[str] = None
@@ -63,6 +72,7 @@ def cleanup_session_dirs(session: UserSession):
 def reset_session(session: UserSession):
     cleanup_session_dirs(session)
     session.mode = None
+    session.zip_name = None
     session.files.clear()
     session.total_bytes = 0
     session.pending_archive = None
@@ -72,44 +82,38 @@ def is_owner(update: Update) -> bool:
     user = update.effective_user
     return bool(user and user.id == OWNER_ID)
 
-def styled_button(text: str, callback_data: str, style: Optional[str] = None) -> InlineKeyboardButton:
-    kwargs = {"text": text, "callback_data": callback_data}
-    if style and "style" in InlineKeyboardButton.__init__.__code__.co_varnames:
-        kwargs["style"] = style
-    return InlineKeyboardButton(**kwargs)
-
 def start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            styled_button("📦 CREATE ZIP", "mode_create", "success"),
-            styled_button("📂 EXTRACT ZIP", "mode_extract", "primary"),
+            InlineKeyboardButton("📦 CREATE ZIP", callback_data="mode_create"),
+            InlineKeyboardButton("📂 EXTRACT ZIP", callback_data="mode_extract"),
         ],
         [
-            styled_button("🔐 LOCK / UNLOCK ZIP", "mode_lock", "danger"),
+            InlineKeyboardButton("🔐 LOCK / UNLOCK ZIP", callback_data="mode_lock"),
         ],
         [
-            styled_button("📊 STATS", "cmd_stats", "primary"),
-            styled_button("🧹 CLEAN TEMP", "cmd_clean", "danger"),
+            InlineKeyboardButton("📊 STATS", callback_data="cmd_stats"),
+            InlineKeyboardButton("🧹 CLEAN TEMP", callback_data="cmd_clean"),
         ],
     ])
 
 def create_batch_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            styled_button("➕ Aur File Jode", "batch_add_more", "primary"),
-            styled_button("🔒 Add Password", "batch_lock_zip", "danger"),
+            InlineKeyboardButton("➕ Aur File Jode", callback_data="batch_add_more"),
+            InlineKeyboardButton("🔒 Add Password", callback_data="batch_lock_zip"),
         ],
         [
-            styled_button("📦 Create Direct Zip", "batch_direct_zip", "success"),
-            styled_button("❌ Cancel", "cmd_clean", "danger"),
+            InlineKeyboardButton("📦 Create Direct Zip", callback_data="batch_direct_zip"),
+            InlineKeyboardButton("❌ Cancel", callback_data="cmd_clean"),
         ],
     ])
 
 def doc_quick_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            styled_button("📂 Unzip", "doc_unzip", "success"),
-            styled_button("🔐 Add Password", "doc_lock", "danger"),
+            InlineKeyboardButton("📂 Unzip", callback_data="doc_unzip"),
+            InlineKeyboardButton("🔐 Add Password", callback_data="doc_lock"),
         ]
     ])
 
@@ -169,6 +173,19 @@ def collect_files(root_dir: str) -> List[str]:
             found.append(os.path.join(root, fn))
     return found
 
+async def add_item_to_batch(message, session: UserSession, local_path: str, label: str, size_bytes: int):
+    session.files.append(local_path)
+    session.total_bytes += size_bytes
+    session.mode = "create_batch"
+    zip_out = f"{sanitize_zip_name(session.zip_name or 'Mr_Sanskari_Archive')}.zip"
+    await message.reply_text(
+        f"✅ Add hua: <code>{label}</code>\n"
+        f"📦 Target ZIP: <code>{zip_out}</code>\n"
+        f"Total items: <b>{len(session.files)}</b>",
+        parse_mode="HTML",
+        reply_markup=create_batch_keyboard(),
+    )
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
@@ -180,7 +197,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Hello Suraj! Welcome to your Personal Archive Assistant.\n"
         f"🔒 <b>OWNER ONLY ACCESS VERIFIED</b> (ID: <code>{OWNER_ID}</code>)\n\n"
         "Select an option below to start:\n"
-        "1️⃣ <b>Create Zip</b> - Batch multiple files into a secure archive\n"
+        "1️⃣ <b>Create Zip</b> - Name your ZIP & batch any files/photos/APKs\n"
         "2️⃣ <b>Extract Zip</b> - Unzip/extract files with instant preview\n"
         "3️⃣ <b>Lock / Unlock Zip</b> - Add password or unlock archives"
     )
@@ -191,8 +208,8 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     session = get_session(OWNER_ID)
     await update.message.reply_text(
-        f"📊 Mode: <code>{session.mode or 'idle'}</code> | Batch: <code>{len(session.files)}</code> | "
-        f"Temp dirs: <code>{len(session.temp_dirs)}</code> | Jobs: <code>{session.jobs_done}</code>",
+        f"📊 Mode: <code>{session.mode or 'idle'}</code> | ZIP: <code>{session.zip_name or '-'}</code> | "
+        f"Batch: <code>{len(session.files)}</code> | Temp dirs: <code>{len(session.temp_dirs)}</code> | Jobs: <code>{session.jobs_done}</code>",
         parse_mode="HTML",
     )
 
@@ -208,7 +225,8 @@ async def cmd_formats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📁 <b>Supported Formats</b>\n"
         "• Extract/Unlock: .zip, .rar, .7z, .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz, .gz, .cbz, .cbr\n"
-        "• Create/Lock: .zip (normal / AES), .7z",
+        "• Create/Lock: .zip (normal / AES), .7z\n"
+        "• Batch items: Photos, APKs, PDFs, docs, audio, video, code, archives",
         parse_mode="HTML",
     )
 
@@ -227,8 +245,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "mode_create":
         reset_session(session)
-        session.mode = "create_wait"
-        await query.message.reply_text("📦 Apna file bheje (Create Zip session start).")
+        session.mode = "create_wait_name"
+        await query.message.reply_text(
+            "✏️ Sabse pehle <b>ZIP file ka naam</b> bheje (jaise: <code>Sanskari_Pack</code>):",
+            parse_mode="HTML",
+        )
     elif data == "mode_extract":
         reset_session(session)
         session.mode = "extract_wait"
@@ -239,14 +260,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("🔐 Lock ya Unlock karne ke liye file/archive bheje.")
     elif data == "cmd_stats":
         await query.message.reply_text(
-            f"📊 Mode: {session.mode or 'idle'} | Batch: {len(session.files)} | Temp dirs: {len(session.temp_dirs)} | Jobs: {session.jobs_done}"
+            f"📊 Mode: {session.mode or 'idle'} | ZIP: {session.zip_name or '-'} | "
+            f"Batch: {len(session.files)} | Temp dirs: {len(session.temp_dirs)} | Jobs: {session.jobs_done}"
         )
     elif data == "cmd_clean":
         reset_session(session)
         await query.message.reply_text("🧹 Temp storage puri tarah clean kar diya gaya.")
     elif data == "batch_add_more":
         session.mode = "create_batch"
-        await query.message.reply_text("➕ Apna aur agla file bhejiye.")
+        await query.message.reply_text("➕ Apna aur agla file, photo ya APK bhejiye.")
     elif data == "batch_direct_zip":
         if not session.files:
             await query.message.reply_text("⚠️ Pehle kam se kam 1 file bheje.")
@@ -264,6 +286,31 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         session.mode = "doc_action_wait_pw"
         await query.message.reply_text("🔑 File lock karne ke liye 1 password bheje:")
 
+async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update) or not update.message.photo:
+        return
+    session = get_session(OWNER_ID)
+    photo = update.message.photo[-1]
+    job_dir = tempfile.mkdtemp(prefix="sanskari_img_")
+    session.temp_dirs.append(job_dir)
+    file_name = f"photo_{len(session.files) + 1}.jpg"
+    local_path = os.path.join(job_dir, file_name)
+    tg_file = await photo.get_file()
+    await tg_file.download_to_drive(custom_path=local_path)
+
+    if session.mode in ("create_wait_name", "create_wait", "create_batch"):
+        if not session.zip_name:
+            session.zip_name = "Mr_Sanskari_Archive"
+        await add_item_to_batch(update.message, session, local_path, file_name, photo.file_size or 0)
+        return
+
+    session.pending_lock_source = local_path
+    await update.message.reply_text(
+        f"🖼️ <code>{file_name}</code> received.",
+        parse_mode="HTML",
+        reply_markup=doc_quick_keyboard(),
+    )
+
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
@@ -280,14 +327,9 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await tg_file.download_to_drive(custom_path=local_path)
 
     if session.mode in ("create_wait", "create_batch"):
-        session.files.append(local_path)
-        session.total_bytes += doc.file_size or 0
-        session.mode = "create_batch"
-        await update.message.reply_text(
-            f"✅ File process hua: <code>{file_name}</code>\nTotal files: <b>{len(session.files)}</b>",
-            parse_mode="HTML",
-            reply_markup=create_batch_keyboard(),
-        )
+        if not session.zip_name:
+            session.zip_name = "Mr_Sanskari_Archive"
+        await add_item_to_batch(update.message, session, local_path, file_name, doc.file_size or 0)
         return
 
     if session.mode == "extract_wait":
@@ -321,6 +363,16 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     session = get_session(OWNER_ID)
 
+    if session.mode == "create_wait_name":
+        session.zip_name = sanitize_zip_name(text)
+        session.mode = "create_wait"
+        await update.message.reply_text(
+            f"📦 ZIP naam set: <code>{session.zip_name}.zip</code>\n"
+            "Ab photo, APK, document ya koi bhi file bheje.",
+            parse_mode="HTML",
+        )
+        return
+
     if session.mode == "wait_create_pw":
         await finalize_create_zip(update.message, session, password=text)
     elif session.mode == "doc_action_wait_pw" and session.pending_lock_source:
@@ -332,12 +384,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def finalize_create_zip(message, session: UserSession, password: Optional[str]):
     out_dir = tempfile.mkdtemp(prefix="sanskari_out_")
     session.temp_dirs.append(out_dir)
-    out_zip = os.path.join(out_dir, "Mr_Sanskari_Archive.zip")
+    base_name = sanitize_zip_name(session.zip_name or "Mr_Sanskari_Archive")
+    out_filename = f"{base_name}.zip"
+    out_zip = os.path.join(out_dir, out_filename)
     try:
         create_zip_file(session.files, out_zip, password=password)
-        caption = "🔐 Locked ZIP ready." if password else "📦 ZIP ready."
+        caption = f"🔐 Locked ZIP ready: {out_filename}" if password else f"📦 ZIP ready: {out_filename}"
         with open(out_zip, "rb") as f:
-            await message.reply_document(document=f, filename="Mr_Sanskari_Archive.zip", caption=caption)
+            await message.reply_document(document=f, filename=out_filename, caption=caption)
         session.jobs_done += 1
     finally:
         reset_session(session)
@@ -379,6 +433,7 @@ def main():
     app.add_handler(CommandHandler("formats", cmd_formats))
     app.add_handler(CommandHandler("ping", cmd_ping))
     app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.run_polling(drop_pending_updates=True)
