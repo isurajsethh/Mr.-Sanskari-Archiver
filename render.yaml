@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: mr-sanskari-archiver
+    env: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        value: "8283878643"
